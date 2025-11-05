@@ -1,0 +1,347 @@
+Nice — I’ll give you a highly functional Replit-ready prototype that actually speeds up downloads by splitting a large file into concurrent ranged requests on the server and streaming the pieces back to the client for reassembly. This is similar to how download accelerators and bonding/proxy solutions improve throughput (if the remote server and server-network allow parallel requests).
+
+Important disclaimers
+
+This is a legal, educational, and self-hosted prototype. Only download files you have the right to download.
+
+Real-world bonding (Speedify) may outperform this because it uses optimized packet-level bonding, multiple relay servers, congestion control and kernel features. This prototype demonstrates the approach and can increase effective download speed when the bottleneck is single-connection throughput and the origin server accepts range requests.
+
+Replit limits (bandwidth, CPU, memory) may affect performance. For production you'd deploy on cloud servers with proper TLS, authentication, limits, and error/retry logic.
+
+What you’ll get
+
+A Node.js server that:
+
+Accepts a WebSocket control connection from the browser.
+
+When the client asks to download a URL with N parts, the server issues concurrent ranged HTTP GETs to the target URL and streams responses back over the WebSocket as binary chunks.
+
+A browser client that:
+
+Opens a WebSocket, requests a download with parts = number of parallel segments.
+
+Receives binary chunks and reassembles them in the right order.
+
+Provides a downloadable file Blob when complete.
+
+Drop-in files you can paste into a Node.js Replit.
+
+Project structure
+speedify-accelerator/
+├─ package.json
+├─ server.js
+├─ README.md
+├─ public/
+│  ├─ index.html
+│  ├─ app.js
+│  └─ styles.css
+└─ .replit   (optional)
+
+package.json
+{
+  "name": "speedify-accelerator",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "ws": "^8.13.0"
+  }
+}
+
+server.js
+// server.js
+// Node 18+ assumed (global fetch available). Express + ws.
+// Prototype: accept websocket download request, perform concurrent ranged fetches, stream chunks back.
+
+const express = require("express");
+const { createServer } = require("http");
+const { WebSocketServer } = require("ws");
+const url = require("url");
+
+const app = express();
+const server = createServer(app);
+const wss = new WebSocketServer({ server });
+
+app.use(express.static("public"));
+
+// helper: get content-length and accept-ranges
+async function probe(targetUrl) {
+  const resp = await fetch(targetUrl, { method: "HEAD" });
+  if (!resp.ok && resp.status !== 200) throw new Error(`HEAD failed: ${resp.status}`);
+  const length = resp.headers.get("content-length");
+  const acceptRanges = resp.headers.get("accept-ranges") || "";
+  return { length: length ? parseInt(length, 10) : null, acceptRanges };
+}
+
+// perform a ranged fetch and stream chunks to ws
+async function rangedFetchToWS(targetUrl, rangeStart, rangeEnd, ws, partIndex) {
+  const headers = {};
+  if (rangeStart !== null) headers.Range = `bytes=${rangeStart}-${rangeEnd === null ? "" : rangeEnd}`;
+  const res = await fetch(targetUrl, { headers });
+  if (!res.ok && res.status !== 206 && res.status !== 200) {
+    ws.send(JSON.stringify({ type: "error", message: `Range fetch failed: ${res.status}`, partIndex }));
+    return;
+  }
+  const reader = res.body.getReader();
+  let offset = rangeStart || 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    // send binary chunk: we'll send a small JSON header first (text) then binary frame
+    // But ws in 'ws' supports sending Buffer directly with JSON meta preceding as text
+    const meta = JSON.stringify({ type: "chunk", partIndex, offset, len: value.length });
+    // send meta as text
+    ws.send(meta);
+    // send binary chunk
+    ws.send(value);
+    offset += value.length;
+  }
+  ws.send(JSON.stringify({ type: "part_complete", partIndex }));
+}
+
+wss.on("connection", (ws, req) => {
+  ws.isAlive = true;
+  ws.on("pong", () => { ws.isAlive = true; });
+
+  ws.on("message", async (raw) => {
+    // messages are JSON control messages only from client
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch (e) { return; }
+    if (msg.type === "download_request") {
+      const targetUrl = msg.url;
+      const parts = Math.max(1, Math.min(16, parseInt(msg.parts || 4, 10))); // cap parts
+      try {
+        const parsed = new URL(targetUrl);
+      } catch (e) {
+        ws.send(JSON.stringify({ type: "error", message: "Invalid URL" }));
+        return;
+      }
+
+      try {
+        const info = await probe(targetUrl);
+        if (!info.length) {
+          // server may not return length - fallback to single-stream
+          ws.send(JSON.stringify({ type: "info", note: "No content-length; falling back to single stream" }));
+          await rangedFetchToWS(targetUrl, null, null, ws, 0);
+          ws.send(JSON.stringify({ type: "download_complete" }));
+          return;
+        }
+        if (!/bytes/i.test(info.acceptRanges) || parts === 1) {
+          // remote doesn't support ranges or user asked single part => single fetch
+          ws.send(JSON.stringify({ type: "info", note: `Range not supported or single part. Fetching single stream (${info.length} bytes).` }));
+          await rangedFetchToWS(targetUrl, 0, info.length - 1, ws, 0);
+          ws.send(JSON.stringify({ type: "download_complete", totalSize: info.length }));
+          return;
+        }
+
+        // compute ranges
+        const chunkSize = Math.floor(info.length / parts);
+        const ranges = [];
+        for (let i = 0; i < parts; i++) {
+          const start = i * chunkSize;
+          const end = (i === parts - 1) ? (info.length - 1) : ((i + 1) * chunkSize - 1);
+          ranges.push({ start, end });
+        }
+
+        ws.send(JSON.stringify({ type: "info", totalSize: info.length, parts }));
+
+        // launch concurrent ranged fetches (fire and forget; they will stream chunks to ws)
+        const promises = ranges.map((r, i) => rangedFetchToWS(targetUrl, r.start, r.end, ws, i));
+        // wait for all to finish
+        await Promise.all(promises);
+        ws.send(JSON.stringify({ type: "download_complete", totalSize: info.length }));
+      } catch (err) {
+        ws.send(JSON.stringify({ type: "error", message: err.message }));
+      }
+    }
+  });
+
+  ws.on("close", () => {});
+});
+
+// simple health ping
+setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (!ws.isAlive) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping(() => {});
+  });
+}, 30000);
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`Server listening on ${PORT}`));
+
+public/index.html
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Speedify-Accelerator — Parallel Downloader</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <link rel="stylesheet" href="styles.css"/>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Parallel Download Accelerator (Prototype)</h1>
+    <p>Enter a direct file URL (supports range requests) and choose parallel parts. This will request the server to perform simultaneous ranged downloads and stream chunks back to your browser.</p>
+
+    <div class="row">
+      <input id="url" placeholder="https://example.com/large-file.zip" />
+      <input id="parts" type="number" min="1" max="16" value="4" style="width:80px"/>
+      <button id="start">Start Download</button>
+    </div>
+
+    <div class="stats" id="stats"></div>
+    <progress id="prog" value="0" max="100" style="width:100%"></progress>
+    <pre id="log"></pre>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
+
+public/app.js
+// public/app.js
+const logEl = document.getElementById('log');
+const statsEl = document.getElementById('stats');
+const prog = document.getElementById('prog');
+const startBtn = document.getElementById('start');
+
+function log(...args) { logEl.textContent += args.join(' ') + '\n'; logEl.scrollTop = logEl.scrollHeight; }
+
+let ws;
+let totalSize = 0;
+let received = 0;
+let buffers = []; // will hold {partIndex, offset, data: Uint8Array}
+let partsCount = 0;
+
+function connectWS() {
+  return new Promise((res, rej) => {
+    ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => { log('WS open'); res(); };
+    ws.onmessage = async (ev) => {
+      // messages may be text (JSON meta) or binary (ArrayBuffer)
+      if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'info') {
+            if (msg.totalSize) totalSize = msg.totalSize;
+            if (msg.parts) partsCount = msg.parts;
+            log('INFO:', msg);
+            statsEl.textContent = `Total size: ${totalSize || 'unknown'} bytes — parts: ${msg.parts || 1}`;
+          } else if (msg.type === 'chunk') {
+            // server sent meta before sending binary chunk; store lastMeta for next binary
+            ws._lastMeta = msg;
+          } else if (msg.type === 'part_complete') {
+            log(`Part ${msg.partIndex} complete`);
+          } else if (msg.type === 'download_complete') {
+            log('Download complete signal from server');
+            assembleAndSave();
+          } else if (msg.type === 'error') {
+            log('ERROR:', msg.message);
+          }
+        } catch (e) {
+          log('text msg:', ev.data);
+        }
+      } else {
+        // binary frame - tie to last meta
+        const meta = ws._lastMeta;
+        const ab = ev.data;
+        const chunk = new Uint8Array(ab);
+        // store chunk
+        buffers.push({ partIndex: meta.partIndex, offset: meta.offset, data: chunk });
+        received += chunk.length;
+        if (totalSize) {
+          prog.value = Math.min(100, Math.round((received / totalSize) * 100));
+        }
+        statsEl.textContent = `Received ${received} / ${totalSize || '?'}`;
+        log(`Received chunk part ${meta.partIndex} offset ${meta.offset} len ${chunk.length}`);
+      }
+    };
+    ws.onerror = (e) => { log('WS error', e); };
+    ws.onclose = () => { log('WS closed'); };
+  });
+}
+
+function assembleAndSave() {
+  if (!totalSize) {
+    log('No content-length. Assembling using the received buffers order (may be out of order).');
+  }
+  // sort buffers by partIndex then offset
+  buffers.sort((a,b) => (a.partIndex - b.partIndex) || (a.offset - b.offset));
+  // concat
+  const totalLen = buffers.reduce((s,b) => s + b.data.length, 0);
+  const out = new Uint8Array(totalLen);
+  let ptr = 0;
+  buffers.forEach(b => {
+    out.set(b.data, ptr);
+    ptr += b.data.length;
+  });
+  const blob = new Blob([out]);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  // try to derive filename from URL
+  const inputUrl = document.getElementById('url').value;
+  try {
+    const pathname = new URL(inputUrl).pathname;
+    const name = pathname.split('/').pop() || 'download.bin';
+    a.download = name;
+  } catch(e) {
+    a.download = 'download.bin';
+  }
+  a.click();
+  URL.revokeObjectURL(url);
+  log('Saved file. Size (bytes):', totalLen);
+}
+
+startBtn.addEventListener('click', async () => {
+  const input = document.getElementById('url').value.trim();
+  const parts = parseInt(document.getElementById('parts').value, 10) || 4;
+  if (!input) return alert('Enter a direct file URL that supports range requests.');
+  buffers = []; totalSize = 0; received = 0; prog.value = 0; logEl.textContent = '';
+  await connectWS();
+  // send download request
+  ws.send(JSON.stringify({ type: 'download_request', url: input, parts }));
+  log('Sent download_request', input, 'parts=', parts);
+});
+
+public/styles.css
+body{font-family:system-ui,Arial;background:#f3f6fb;padding:18px}
+.wrap{max-width:900px;margin:0 auto;background:white;padding:18px;border-radius:10px;box-shadow:0 8px 30px rgba(20,30,60,0.06)}
+.row{display:flex;gap:8px;margin:12px 0}
+input[type="text"], input[type="number"], input {padding:8px;border-radius:6px;border:1px solid #d0d7e0;flex:1}
+button{padding:8px 12px;border-radius:6px;border:none;background:#0ea5a4;color:#fff;cursor:pointer}
+.stats{margin:8px 0;color:#374151}
+pre{background:#0b1220;color:#e6f2ff;padding:12px;border-radius:8px;min-height:120px;overflow:auto}
+
+README.md (short)
+# Speedify-Accelerator (prototype)
+
+A Replit prototype that speeds up downloads by performing concurrent ranged fetches on the server and streaming results back to the browser.
+
+## Run
+1. Create a Node.js Replit.
+2. Paste files.
+3. `npm install` (Replit usually does this automatically).
+4. Start the server (Replit runs `npm start`).
+5. Open the web preview, enter a direct file URL (supports HTTP range requests) and pick number of parts.
+
+## Notes
+- Performance depends on origin server allowing multiple ranges and Replit resource limits.
+- For production: add HTTPS, auth, rate-limits, retries, backpressure, streaming optimizations, and deploy to a cloud VM close to your users.
+
+Tips to get better speed in practice
+
+Pick a host close to the file origin — latency matters. Deploy your accelerator on a server with good egress.
+
+Increase concurrency carefully — too many parallel requests can overwhelm the origin or hit rate limits. 4–8 parts is usually a good start.
+
+Use streaming & pipelining — do not buffer whole parts when possible; pipe chunks directly to client. The prototype already streams chunks.
+
+HTTP/2 or HTTP/3 — many servers already multiplex multiple streams in one connection; parallel ranged requests might not help as much for HTTP/2/3 endpoints.
+
+Use multiple uplinks (real bonding) — for real multi-ISP gains you need multiple physical links + bonding or VPNs (production Speedify uses multiple link aggregation + centralized relay servers).
